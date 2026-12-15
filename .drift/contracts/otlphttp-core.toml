@@ -1,0 +1,145 @@
+drift = "0.3"
+id = "otlphttp-core"
+intent = "Verify OTLP/HTTP Protobuf exporter fail-closed config, pre-construction byte reservation, 200 partial_success zero-retry, 400 immediate stop, 429 Retry-After delta and IMF-fixdate deadline discipline, gzip anti-bomb reply decoding, and trace-log correlation with redaction."
+
+[use]
+profile = "otlphttp-api@1"
+
+[scope]
+surface = "otlphttp"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["otlphttp.v", "queue.v", "encode.v", "drain.v", "otlphttp_test.v", "otlphttp_laws_test.v"]
+
+[cases.config-zero-limits-rejected]
+at = ["unit"]
+writes = []
+when.operation = "config_zero_limits"
+then.ok = false
+then.error_code = "264001"
+then.category = "invalid_input"
+
+[cases.config-nil-transport-rejected]
+at = ["unit"]
+writes = []
+when.operation = "config_nil_transport"
+then.ok = false
+then.error_code = "264001"
+then.category = "invalid_input"
+
+[cases.config-missing-resource-rejected]
+at = ["unit"]
+writes = []
+when.operation = "config_missing_resource"
+then.ok = false
+then.error_code = "264001"
+then.category = "invalid_input"
+
+[cases.record-oversized-rejected-before-queue]
+at = ["unit"]
+writes = []
+when.operation = "oversized_record"
+when.int_limit = 256
+when.int_input = 300
+then.ok = false
+then.error_code = "264005"
+then.category = "limit_exceeded"
+then.int_output = 1
+then.int_secondary = 0
+
+[cases.queue-full-drops-newest-respects-cap]
+at = ["unit"]
+writes = []
+when.operation = "queue_full_drop_newest"
+when.int_limit = 320
+when.int_input = 20
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.http-200-partial-success-zero-retries]
+at = ["unit"]
+writes = []
+when.operation = "http_200_partial_success"
+when.int_input = 5
+when.int_extra = 3
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 3
+then.int_tertiary = 1
+
+[cases.http-400-bad-request-stops-immediately]
+at = ["unit"]
+writes = []
+when.operation = "http_400_stop"
+when.int_input = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 2
+then.int_tertiary = 1
+
+[cases.http-429-retry-after-honoured-within-deadline]
+at = ["unit"]
+writes = []
+when.operation = "http_429_retry_after"
+when.text_arg = "5"
+when.int_limit = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 2
+then.int_tertiary = 5000000000
+then.bool_output = false
+
+[cases.http-429-retry-after-exceeds-deadline-stops-early]
+at = ["unit"]
+writes = []
+when.operation = "http_429_retry_after"
+when.text_arg = "5"
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 1
+then.int_tertiary = 5000000000
+then.bool_output = true
+
+[cases.retry-after-imf-fixdate-parsed-and-weekday-checked]
+at = ["unit"]
+writes = []
+when.operation = "retry_after_imf"
+when.text_arg = "Wed, 01 Jan 2025 00:00:07 GMT"
+when.text_extra = "Thu, 01 Jan 2025 00:00:07 GMT"
+when.int_input = 1735689600
+then.ok = true
+then.error_code = ""
+then.int_output = 7000000000
+then.bool_output = true
+
+[cases.reply-gzip-bomb-and-unsupported-encoding-rejected]
+at = ["unit"]
+writes = []
+when.operation = "reply_anti_bomb"
+when.int_limit = 1024
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.bool_output = true
+
+[cases.trace-log-correlation-and-secret-redaction]
+at = ["unit"]
+writes = []
+when.operation = "trace_log_correlate_redact"
+when.text_arg = "SECRET_SENTINEL_DRIFT99"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 2

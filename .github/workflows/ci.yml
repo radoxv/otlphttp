@@ -1,0 +1,26 @@
+name: CI
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    uses: radoxv/.github/.github/workflows/v-library-ci.yml@a8a45ac9df90b393952265f4d144ab356530e0d4 # v1.0.5
+    with:
+      v_deps: 'radoxv/base@v0.2.4:base,radoxv/memory@v0.2.0:memory,radoxv/observe@v0.2.0:observe,radoxv/collections@v0.2.0:collections,radoxv/kernels@v0.3.1:kernels,radoxv/codec@v0.2.0:codec,radoxv/tasks@v0.2.0:tasks'
+      run_ext_probe: true
+      run_lsan: true
+      run_tsan: true
+      run_vlint: true
+      run_bridge_provenance: true
+      run_windows: true

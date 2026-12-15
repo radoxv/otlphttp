@@ -39,7 +39,15 @@ def main():
             link.symlink_to(ROOT)
         vmodules_root = shim
     existing_vm = os.environ.get('VMODULES', '')
-    vmodules_val = str(vmodules_root) + (os.pathsep + existing_vm if existing_vm else '') if vmodules_root else existing_vm
+    parts = []
+    if vmodules_root:
+        parts.append(str(vmodules_root))
+    if existing_vm:
+        parts.append(existing_vm)
+    default_vm = Path.home() / '.vmodules'
+    if default_vm.is_dir() and str(default_vm) not in parts:
+        parts.append(str(default_vm))
+    vmodules_val = os.pathsep.join(parts)
     env = dict(os.environ, V_C_ERROR_BUG_REPORT_DISABLED='1', VMODULES=vmodules_val)
     if args.format or args.vet:
         sources=sorted(p.relative_to(ROOT) for p in ROOT.rglob('*.v') if eligible(p, module))

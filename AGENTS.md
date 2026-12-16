@@ -45,9 +45,10 @@ traces (`/v1/traces`) and logs (`/v1/logs`) with caller-injected `TransportRef`
   quiescent and strictly idempotent, release `IError` via
   `errors.destroy_error(err)`, and verify 0 leaks (`make lsan`) and 0 races
   (`make tsan`). Always set `V_C_ERROR_BUG_REPORT_DISABLED=1`.
-- **Evidence integrity:** never weaken checks or oracles, never fabricate or
-  replay proof, never edit trust roots or workflows without explicit owner
-  approval, and never run `drift approve` on the owner's behalf.
+- **Evidence integrity ([Assertide](https://github.com/rad-ox/assertide)):**
+  never weaken checks or oracles, never fabricate or replay proof, never edit
+  trust roots or workflows without explicit owner approval, and never run
+  `drift approve` on the owner's behalf.
 - **Changelog & review:** update `CHANGELOG.md` under `## [Unreleased]` for
   code, build, and contract PRs (or apply `skip-changelog`).
 

@@ -57,7 +57,8 @@ before releasing `inflight_bytes`):
 ## Lock Hierarchy & Quiescence
 
 - A single `sync.Mutex` (`st.mtx`) protects queue metadata, byte buckets,
-  counters, `closed`, `destroy_pending`, `active_producers`, and `drainer_active` / `drainer_tid`.
+  counters, `closed`, `destroy_pending`, `active_producers`, `active_closers`,
+  and `drainer_active` / `drainer_tid`.
 - **Never held during I/O or waits:** `st.mtx` is always released before
   encoding records, encoding outer batches, invoking `TransportRef.send_fn`,
   decompressing/decoding HTTP replies, or sleeping between retries.
@@ -68,10 +69,15 @@ before releasing `inflight_bytes`):
   the same exporter on `drainer_tid`, `enter_producer` rejects it immediately
   with `err_reentrant_export` and increments `dropped_local`.
 - **Quiescence & deferred re-entrant teardown on `close()` / `destroy()`:**
-  `close()` sets `closed = true` under `st.mtx` and waits until
+  `Exporter` is a single-owner handle: callers must synchronize teardown so no
+  new `close()`, `drain()`, `report()`, or sink-acquisition call enters
+  concurrently with or after `destroy()`. `close()` sets `closed = true` and
+  tracks `active_closers` under `st.mtx`, waiting until
   `active_producers == 0 && !drainer_active` (returning early without deadlock
   if invoked re-entrantly on `drainer_tid`). `destroy()` enforces confirmed
-  quiescence before freeing storage: if called re-entrantly from inside
-  `SendFn` or `SleepFn`, it sets `destroy_pending = true` and detaches the
-  handle so `drain()`'s exit `defer` waits for `active_producers == 0` and
-  frees `ExporterState` safely with zero use-after-free.
+  quiescence before freeing storage (`active_producers == 0 && !drainer_active
+  && active_closers == 0`): if called re-entrantly from inside `SendFn` or
+  `SleepFn`, it sets `destroy_pending = true` and detaches the handle so
+  `drain()`'s exit `defer` waits for all active producers and already-registered
+  `close()` waiters to exit and frees `ExporterState` safely with zero
+  use-after-free.

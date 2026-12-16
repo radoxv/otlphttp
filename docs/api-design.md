@@ -29,7 +29,7 @@
 | HTTP Status / Condition | Retryable? | Outcome Accounting |
 | :--- | :---: | :--- |
 | `200 OK` (valid body / empty) | **No** | `sent += batch - rejected`; `rejected += partial_success.rejected` (0 retries even when `rejected > 0`) |
-| `200 OK` (corrupt / bomb / unsupported encoding / `rejected > batch`) | **No** | `unknown_outcome += batch` (never duplicate-send after `200 OK`) |
+| `200 OK` (corrupt / bomb / unsupported encoding / non-protobuf `Content-Type` / `rejected > batch`) | **No** | `unknown_outcome += batch` (never duplicate-send after `200 OK`) |
 | `400` and permanent `4xx` (`!= 429`), `501` | **No** | `rejected += batch` (stops immediately on attempt 1) |
 | `429`, `503` | Yes (up to `max_attempts`) | Honours `Retry-After` or seeded exponential backoff; on exhaustion `rejected += batch` |
 | `502`, `504`, transport error / timeout | Yes (up to `max_attempts`) | Honours `Retry-After` (for `502`/`504`) or seeded exponential backoff; on exhaustion `unknown_outcome += batch` |
@@ -51,7 +51,8 @@
   preserving the parked batch.
 - With a `base.clock.ManualClock` (`domain_id() != 0`):
   - If `Config.sleep_fn` is provided, `drain()` invokes `sleep_fn` and verifies
-    that the virtual clock actually reached `target_ns` before retrying.
+    that the required retry delay has elapsed on the virtual clock before
+    retrying.
   - If `Config.sleep_fn` is nil, `drain()` never blocks or deadlocks; it defers
     the signal cleanly until the caller advances the virtual clock and calls
     `drain()` again.

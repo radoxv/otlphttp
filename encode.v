@@ -857,8 +857,8 @@ fn decode_partial_success_msg_into(sub []u8, want_msg bool, mut acc PartialSucce
 		pos += tn
 		field_num := tag >> 3
 		wire_type := tag & 0x07
-		if field_num == 0 {
-			return errors.new_literal(err_corrupt_reply, .corrupt, 'zero field number in partial_success')
+		if field_num == 0 || tag > u64(max_u32) {
+			return errors.new_literal(err_corrupt_reply, .corrupt, 'invalid field tag in partial_success')
 		}
 		if field_num == 1 {
 			if wire_type != 0 {
@@ -932,8 +932,8 @@ fn decode_export_response_internal(body []u8, want_msg bool) !PartialSuccess {
 		pos += tn
 		field_num := tag >> 3
 		wire_type := tag & 0x07
-		if field_num == 0 {
-			return errors.new_literal(err_corrupt_reply, .corrupt, 'zero field number in OTLP response')
+		if field_num == 0 || tag > u64(max_u32) {
+			return errors.new_literal(err_corrupt_reply, .corrupt, 'invalid field tag in OTLP response')
 		}
 		if field_num == 1 {
 			if wire_type != 2 {
@@ -967,9 +967,19 @@ pub fn decode_export_response(body []u8) !PartialSuccess {
 	return decode_export_response_internal(body, true)
 }
 
-fn ascii_eq_ci_trimmed(s string, target string) bool {
-	mut lo := 0
-	mut hi := s.len
+fn has_http_header_control_bytes(s string) bool {
+	for i := 0; i < s.len; i++ {
+		b := s[i]
+		if (b < 0x20 && b != `\t`) || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+fn ascii_eq_ci_trimmed_range(s string, start int, end int, target string) bool {
+	mut lo := start
+	mut hi := end
 	for lo < hi && (s[lo] == ` ` || s[lo] == `\t`) {
 		lo++
 	}
@@ -993,6 +1003,27 @@ fn ascii_eq_ci_trimmed(s string, target string) bool {
 		}
 	}
 	return true
+}
+
+fn ascii_eq_ci_trimmed(s string, target string) bool {
+	return ascii_eq_ci_trimmed_range(s, 0, s.len, target)
+}
+
+fn is_valid_protobuf_content_type(ct string) bool {
+	if ct == '' {
+		return true
+	}
+	if has_http_header_control_bytes(ct) || !observe.is_valid_utf8(ct) {
+		return false
+	}
+	mut semi := ct.len
+	for i := 0; i < ct.len; i++ {
+		if ct[i] == `;` {
+			semi = i
+			break
+		}
+	}
+	return ascii_eq_ci_trimmed_range(ct, 0, semi, protobuf_content_type)
 }
 
 fn is_blank_ascii(s string) bool {

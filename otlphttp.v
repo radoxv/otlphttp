@@ -120,7 +120,10 @@ pub:
 // Ownership contract under -gc none: content_type, content_encoding, and
 // retry_after are transport-owned borrowed views valid until the next SendFn
 // invocation or Exporter.destroy(); otlphttp reads them synchronously and never
-// frees them. raw_body_bytes == 0 indicates the full raw reply length equals
+// frees them. On 200 OK, an empty content_type skips media-type checking, while
+// any non-empty content_type must match application/x-protobuf (case-insensitive,
+// OWS-trimmed, optional ';' parameters permitted without control bytes or invalid
+// UTF-8). raw_body_bytes == 0 indicates the full raw reply length equals
 // body_len; any positive raw_body_bytes != u64(body_len) marks a truncated reply.
 pub struct HttpReply {
 pub:
@@ -203,7 +206,8 @@ mut:
 	records         []QueuedRecord
 	reserved_bytes  u64
 	attempts        int
-	not_before_ns   u64
+	parked_at_ns    u64
+	retry_delay_ns  u64
 	clock_domain_id u64
 }
 
@@ -222,7 +226,8 @@ fn (mut b PendingBatch) destroy() {
 	b.scope_name = ''
 	b.reserved_bytes = 0
 	b.attempts = 0
-	b.not_before_ns = 0
+	b.parked_at_ns = 0
+	b.retry_delay_ns = 0
 	b.clock_domain_id = 0
 }
 
@@ -248,6 +253,7 @@ mut:
 	closed               bool
 	destroy_pending      bool
 	active_producers     int
+	active_closers       int
 	drainer_active       bool
 	drainer_tid          u64
 	constructing_bytes   u64
@@ -288,14 +294,27 @@ fn has_control_bytes(s string) bool {
 	return false
 }
 
+fn is_ascii_hex_digit(b u8) bool {
+	return (b >= `0` && b <= `9`) || (b >= `A` && b <= `F`) || (b >= `a` && b <= `f`)
+}
+
 fn validate_http_path(path string) ! {
-	if path == '' || path[0] != `/` || !observe.is_valid_utf8(path) {
+	if path == '' || path[0] != `/` || (path.len >= 2 && path[1] == `/`) {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid OTLP/HTTP endpoint path')
 	}
 	for i := 0; i < path.len; i++ {
 		b := path[i]
-		if b <= 0x20 || b == 0x7f {
-			return errors.new_literal(err_invalid_config, .invalid_input, 'OTLP/HTTP endpoint path contains whitespace or control bytes')
+		if b <= 0x20 || b >= 0x7f || b == `#` || b == `\\` || b == `"` || b == `<` || b == `>`
+			|| b == `[` || b == `]` || b == `{` || b == `}` || b == `|` || b == `^`
+			|| b == u8(0x60) {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'OTLP/HTTP endpoint path contains forbidden or control bytes')
+		}
+		if b == `%` {
+			if path.len - i < 3 || !is_ascii_hex_digit(path[i + 1])
+				|| !is_ascii_hex_digit(path[i + 2]) {
+				return errors.new_literal(err_invalid_config, .invalid_input, 'OTLP/HTTP endpoint path contains malformed percent-encoding')
+			}
+			i += 2
 		}
 	}
 }
@@ -313,6 +332,9 @@ fn validate_resource_attrs(service_name string, attrs []ResourceAttr) ! {
 		}
 		if !observe.is_valid_utf8(a.value) {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'invalid UTF-8 in resource attribute value')
+		}
+		if a.key == 'service.name' && has_control_bytes(a.value) {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'invalid service.name in resource_attrs')
 		}
 		if service_name != '' && a.key == 'service.name' {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'duplicate service.name in resource_attrs')
@@ -573,7 +595,8 @@ fn snapshot_report(st &ExporterState, retry_deferred bool, next_retry_delay_ns u
 }
 
 // close marks e closed and waits for all active sink callbacks and any active
-// drainer to finish (quiescence). Strictly idempotent.
+// drainer to finish (quiescence). Strictly idempotent. Callers must not invoke
+// close() concurrently with or after destroy() on the single-owner handle.
 pub fn (mut e Exporter) close() {
 	if e.state == unsafe { nil } {
 		return
@@ -583,17 +606,21 @@ pub fn (mut e Exporter) close() {
 	st.mtx.lock()
 	st.closed = true
 	reentrant_drainer := st.drainer_active && st.drainer_tid == self_tid
-	st.mtx.unlock()
 	if reentrant_drainer {
+		st.mtx.unlock()
 		return
 	}
+	st.active_closers++
+	st.mtx.unlock()
 	for {
 		st.mtx.lock()
 		done := st.active_producers == 0 && !st.drainer_active
-		st.mtx.unlock()
 		if done {
+			st.active_closers--
+			st.mtx.unlock()
 			break
 		}
+		st.mtx.unlock()
 		time.sleep(100 * time.microsecond)
 	}
 }
@@ -634,9 +661,12 @@ fn free_exporter_state(st_ptr &ExporterState) {
 }
 
 // destroy closes e (waiting for quiescence) and releases all owned heap buffers.
+// Single-owner contract: callers must ensure no new close(), drain(), report(),
+// or sink-acquisition calls begin concurrently with or after destroy().
 // If invoked re-entrantly from inside an active drainer callback (SendFn or
 // SleepFn), reclamation is safely deferred until drain() exits and all active
-// producers have quiesced. Strictly idempotent under -gc none.
+// producers and already-registered close() waiters have quiesced. Strictly
+// idempotent under -gc none.
 pub fn (mut e Exporter) destroy() {
 	if e.state == unsafe { nil } {
 		return
@@ -655,7 +685,7 @@ pub fn (mut e Exporter) destroy() {
 	st.mtx.unlock()
 	for {
 		st.mtx.lock()
-		done := st.active_producers == 0 && !st.drainer_active
+		done := st.active_producers == 0 && !st.drainer_active && st.active_closers == 0
 		st.mtx.unlock()
 		if done {
 			break

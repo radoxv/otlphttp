@@ -36,17 +36,19 @@ fn (mut c CapturedReq) destroy() {
 
 struct MockTransport {
 mut:
-	mtx               &sync.Mutex = unsafe { nil }
-	calls             int
-	status_seq        []int
-	retry_after_seq   []string
-	reply_body        []u8
-	content_encoding  string
-	raw_body_override u64
-	fail_transport    bool
-	fail_first_n      int
-	captured          []CapturedReq
-	capture_limit     int
+	mtx                       &sync.Mutex = unsafe { nil }
+	calls                     int
+	status_seq                []int
+	retry_after_seq           []string
+	reply_body                []u8
+	content_encoding          string
+	has_content_type_override bool
+	content_type_override     string
+	raw_body_override         u64
+	fail_transport            bool
+	fail_first_n              int
+	captured                  []CapturedReq
+	capture_limit             int
 }
 
 fn new_mock_transport(capture_limit int) MockTransport {
@@ -106,6 +108,7 @@ fn mock_send_cb(user_data voidptr, req RequestView, mut reply_buf []u8, mut _ bc
 	}
 	ra := if idx < m.retry_after_seq.len { m.retry_after_seq[idx] } else { '' }
 	enc := m.content_encoding
+	ct := if m.has_content_type_override { m.content_type_override } else { protobuf_content_type }
 	raw_ovr := m.raw_body_override
 	mut copy_len := 0
 	if status == 200 && m.reply_body.len > 0 {
@@ -120,7 +123,7 @@ fn mock_send_cb(user_data voidptr, req RequestView, mut reply_buf []u8, mut _ bc
 	}
 	return HttpReply{
 		status_code:      status
-		content_type:     protobuf_content_type
+		content_type:     ct
 		content_encoding: enc
 		retry_after:      ra
 		body_len:         copy_len
@@ -1150,16 +1153,18 @@ fn blocking_send_cb(user_data voidptr, _ RequestView, mut _ []u8, mut _ bctx.Con
 	mut p := unsafe { &DrainerProbeState(user_data) }
 	// 1. Verify re-entrant telemetry on same drainer thread is rejected cleanly.
 	ss := p.exp.span_sink() or { panic(err) }
+	mut re_code := 0
 	if _ := ss.write(make_test_span('reentrant', 's', 1_700_000_000, 1_700_000_001, 9,
 		9, []observe.AttrView{}))
 	{
-		p.reentrant_err_code = 0
+		re_code = 0
 	} else {
-		p.reentrant_err_code = errors.code_of(err)
+		re_code = errors.code_of(err)
 		errors.destroy_error(err)
 	}
 
 	p.in_send_entered.lock()
+	p.reentrant_err_code = re_code
 	p.entered = true
 	p.in_send_entered.unlock()
 
@@ -1197,7 +1202,10 @@ fn concurrent_drainer_worker(p &DrainerProbeState) {
 
 fn concurrent_producer_during_io_worker(p &DrainerProbeState) {
 	mut st := unsafe { &DrainerProbeState(p) }
-	ls := st.exp.log_sink() or { return }
+	ls := st.exp.log_sink() or {
+		errors.destroy_error(err)
+		return
+	}
 	ls.write(make_test_log('during-io', 's', 1_700_000_001, .info, []observe.AttrView{})) or {
 		errors.destroy_error(err)
 		return
@@ -1798,4 +1806,1029 @@ fn test_repeated_partial_success_merge_and_boundary_errors() {
 		assert errors.code_of(err) == err_invalid_config
 		errors.destroy_error(err)
 	}
+}
+
+fn test_http_path_and_resource_delimiter_hardening() {
+	mut mt := new_mock_transport(2)
+	defer {
+		mt.destroy()
+	}
+	tref := TransportRef{
+		send_fn:   mock_send_cb
+		user_data: &mt
+	}
+	valid_l := Limits{
+		max_queue_bytes: 8192
+		max_batch_bytes: 4096
+		max_reply_bytes: 512
+		max_attempts:    2
+	}
+
+	// Reject CRLF, space, fragment, backslash, protocol-relative //, brackets, malformed %XX, non-ASCII, and C1 control bytes in paths.
+	mut bad_paths := [
+		'/v1/traces\r\nX-Injected: 1',
+		'/v1/traces\nX-Injected: 1',
+		'/v1/traces HTTP/1.1',
+		'/v1/traces#fragment',
+		'/v1\\traces',
+		'//evil.example/v1/traces',
+		'/v1/[traces]',
+		'/v1/traces%',
+		'/v1/traces%2',
+		'/v1/traces%ZZ',
+		'/v1/tràces',
+		'/v1/traces\xc2\x85',
+		'/v1/traces"bad',
+		'/v1/traces<script>',
+	]
+	defer {
+		unsafe { (&array(&bad_paths)).free() }
+	}
+	for p in bad_paths {
+		if mut e := new_exporter_with_config(Config{
+			limits:       valid_l
+			service_name: 'svc'
+			traces_path:  p
+		}, tref)
+		{
+			e.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+		if mut e := new_exporter_with_config(Config{
+			limits:       valid_l
+			service_name: 'svc'
+			logs_path:    p
+		}, tref)
+		{
+			e.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+
+	// Reject control bytes in service.name whether supplied via service_name or resource_attrs.
+	mut bad_svc_attr := [
+		ResourceAttr{
+			key:   'service.name'
+			value: 'orders\r\nX-Evil: 1'
+		},
+	]
+	defer {
+		unsafe { bad_svc_attr.free() }
+	}
+	if mut e := new_exporter_with_config(Config{
+		limits:         valid_l
+		resource_attrs: bad_svc_attr
+	}, tref)
+	{
+		e.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Valid ASCII origin-form path with percent-encoding and query parameters succeeds.
+	mut ok_exp := new_exporter_with_config(Config{
+		limits:       valid_l
+		service_name: 'svc'
+		traces_path:  '/otlp/v1/traces%2Fbatch?tenant=prod-1&env=eu%20west'
+		logs_path:    '/otlp/v1/logs%2Fbatch?tenant=prod-1'
+	}, tref) or { panic(err) }
+	ok_exp.destroy()
+}
+
+fn test_200_reply_content_type_validation_and_protobuf_32bit_tag_bound() {
+	// 1. Non-protobuf or CRLF-injected Content-Type on 200 OK fails closed as unknown_outcome (0 retries),
+	// even when the body bytes ("00") would otherwise parse as an unknown protobuf field.
+	mut bad_cts := [
+		'text/html',
+		'application/json',
+		'   ',
+		'application/x-protobuf\r\nX-Injected: 1',
+		'application/x-protobuf; charset=utf-8\r\n',
+		'application/x-protobuf\x00',
+	]
+	defer {
+		unsafe { (&array(&bad_cts)).free() }
+	}
+	for ct in bad_cts {
+		mut mt := new_mock_transport(2)
+		mt.has_content_type_override = true
+		mt.content_type_override = ct
+		mt.reply_body = [u8(`0`), `0`] // 0x30 0x30 parses as field 6 varint 48 if Content-Type is ignored!
+		mut exp := new_exporter_with_config(Config{
+			limits:       Limits{
+				max_queue_bytes: 8192
+				max_batch_bytes: 4096
+				max_reply_bytes: 512
+				max_attempts:    3
+			}
+			service_name: 'ct-check'
+		}, TransportRef{
+			send_fn:   mock_send_cb
+			user_data: &mt
+		}) or { panic(err) }
+		ls := exp.log_sink() or { panic(err) }
+		ls.write(make_test_log('probe', 'svc', 1_735_689_600, .info, []observe.AttrView{})) or {
+			panic(err)
+		}
+		mut ctx := bctx.background()
+		rep := exp.drain(mut ctx) or { panic(err) }
+		assert mt.calls == 1
+		assert rep.sent == 0
+		assert rep.unknown_outcome == 1
+		exp.destroy()
+		mt.destroy()
+	}
+
+	// 2. Valid application/x-protobuf with OWS/parameters or omitted empty Content-Type succeeds.
+	mut ok_cts := [
+		'',
+		'application/x-protobuf',
+		'  Application/X-Protobuf ; charset=utf-8 ',
+	]
+	defer {
+		unsafe { (&array(&ok_cts)).free() }
+	}
+	for ct in ok_cts {
+		mut mt := new_mock_transport(2)
+		mt.has_content_type_override = true
+		mt.content_type_override = ct
+		mut exp := new_exporter_with_config(Config{
+			limits:       Limits{
+				max_queue_bytes: 8192
+				max_batch_bytes: 4096
+				max_reply_bytes: 512
+				max_attempts:    2
+			}
+			service_name: 'ct-ok'
+		}, TransportRef{
+			send_fn:   mock_send_cb
+			user_data: &mt
+		}) or { panic(err) }
+		ls := exp.log_sink() or { panic(err) }
+		ls.write(make_test_log('ok', 'svc', 1_735_689_600, .info, []observe.AttrView{})) or {
+			panic(err)
+		}
+		mut ctx := bctx.background()
+		rep := exp.drain(mut ctx) or { panic(err) }
+		assert mt.calls == 1
+		assert rep.sent == 1
+		assert rep.unknown_outcome == 0
+		exp.destroy()
+		mt.destroy()
+	}
+
+	// 3. Protobuf tags > 32-bit (tag > max_u32) rejected as corrupt in both outer and partial_success messages.
+	mut bad_outer_tag := [u8(0x88), 0x80, 0x80, 0x80, 0x10, 0x01]
+	defer {
+		unsafe { bad_outer_tag.free() }
+	}
+	if mut p := decode_export_response(bad_outer_tag) {
+		p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_reply
+		errors.destroy_error(err)
+	}
+
+	mut bad_inner_tag := [u8(0x0a), 0x06, 0x88, 0x80, 0x80, 0x80, 0x10, 0x01]
+	defer {
+		unsafe { bad_inner_tag.free() }
+	}
+	if mut p := decode_export_response(bad_inner_tag) {
+		p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_reply
+		errors.destroy_error(err)
+	}
+}
+
+fn test_retry_after_overflow_clamps_monotonically_and_crlf_falls_back() {
+	// 1. Overflowing digits followed by CRLF/garbage MUST fail with .invalid_input, not .limit_exceeded.
+	if _ := parse_retry_after_ns('99999999999999999999\r\nX-Evil: 1', 1_735_689_600) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_retry_after
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+	// Pure overflowing delta-seconds fails parse_retry_after_ns with .limit_exceeded.
+	if _ := parse_retry_after_ns('99999999999999999999', 1_735_689_600) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_retry_after
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// 2. On 429 with valid overflowing Retry-After, drainer clamps monotonically to max_retry_after_ms (5s),
+	// NOT falling back to short 100ms exponential backoff.
+	wall := bclock.new_timestamp(1_735_689_600, 0, 0, .utc_z, 0, .manual) or { panic(err) }
+	mut mc := bclock.new_manual_clock(wall, 1_000_000_000) or { panic(err) }
+	defer {
+		mc.destroy()
+	}
+	mono := mc.monotonic_source() or { panic(err) }
+	mut root := bctx.background_with_clock(mono) or { panic(err) }
+
+	mut mt_ov := new_mock_transport(2)
+	defer {
+		mt_ov.destroy()
+	}
+	mt_ov.status_seq = [429, 200]
+	mt_ov.retry_after_seq = ['99999999999999999999', '']
+	mut exp_ov := new_exporter_with_config(Config{
+		limits:             Limits{
+			max_queue_bytes: 8192
+			max_batch_bytes: 4096
+			max_reply_bytes: 512
+			max_attempts:    3
+		}
+		service_name:       'ra-ov'
+		retry_base_ms:      100
+		retry_max_ms:       500
+		max_retry_after_ms: 5_000
+	}, TransportRef{
+		send_fn:   mock_send_cb
+		user_data: &mt_ov
+	}) or { panic(err) }
+	defer {
+		exp_ov.destroy()
+	}
+	ls_ov := exp_ov.log_sink() or { panic(err) }
+	ls_ov.write(make_test_log('ov', 'svc', 1_735_689_600, .info, []observe.AttrView{})) or {
+		panic(err)
+	}
+	rep_ov := exp_ov.drain(mut root) or { panic(err) }
+	assert rep_ov.retry_deferred
+	assert rep_ov.next_retry_delay_ns == 5_000_000_000
+
+	// 3. On 429 with CRLF-corrupted Retry-After, drainer rejects header and falls back to bounded backoff (50..100ms).
+	mut mt_crlf := new_mock_transport(2)
+	defer {
+		mt_crlf.destroy()
+	}
+	mt_crlf.status_seq = [429, 200]
+	mt_crlf.retry_after_seq = ['5\r\nX-Injected: 1', '']
+	mut exp_crlf := new_exporter_with_config(Config{
+		limits:             Limits{
+			max_queue_bytes: 8192
+			max_batch_bytes: 4096
+			max_reply_bytes: 512
+			max_attempts:    3
+		}
+		service_name:       'ra-crlf'
+		retry_base_ms:      100
+		retry_max_ms:       500
+		max_retry_after_ms: 5_000
+		jitter_seed:        42
+	}, TransportRef{
+		send_fn:   mock_send_cb
+		user_data: &mt_crlf
+	}) or { panic(err) }
+	defer {
+		exp_crlf.destroy()
+	}
+	ls_crlf := exp_crlf.log_sink() or { panic(err) }
+	ls_crlf.write(make_test_log('crlf', 'svc', 1_735_689_600, .info, []observe.AttrView{})) or {
+		panic(err)
+	}
+	rep_crlf := exp_crlf.drain(mut root) or { panic(err) }
+	assert rep_crlf.retry_deferred
+	assert rep_crlf.next_retry_delay_ns >= 50_000_000
+	assert rep_crlf.next_retry_delay_ns <= 100_000_000
+}
+
+fn test_encoding_boundaries_non_finite_floats_redacted_and_invalid_utf8() {
+	mut mt := new_mock_transport(4)
+	defer {
+		mt.destroy()
+	}
+	mut exp := new_exporter_with_config(Config{
+		limits:       Limits{
+			max_queue_bytes: 16384
+			max_batch_bytes: 8192
+			max_reply_bytes: 512
+			max_attempts:    2
+		}
+		service_name: 'enc-bounds'
+	}, TransportRef{
+		send_fn:   mock_send_cb
+		user_data: &mt
+	}) or { panic(err) }
+	defer {
+		exp.destroy()
+	}
+	ss := exp.span_sink() or { panic(err) }
+	ls := exp.log_sink() or { panic(err) }
+
+	// Reject +Inf, -Inf, NaN in spans and logs, plus AttrKind.unset.
+	mut bad_floats := [math.inf(1), math.inf(-1), math.nan()]
+	defer {
+		unsafe { bad_floats.free() }
+	}
+	for f in bad_floats {
+		mut a := [observe.attr_float('f', f)]
+		if _ := ss.write(make_test_span('s', 'sc', 1_735_689_600, 1_735_689_601, 1, 1, a)) {
+			unsafe { a.free() }
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_record
+			errors.destroy_error(err)
+		}
+		if _ := ls.write(make_test_log('m', 'sc', 1_735_689_600, .info, a)) {
+			unsafe { a.free() }
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_record
+			errors.destroy_error(err)
+		}
+		unsafe { a.free() }
+	}
+	mut unset_a := [observe.AttrView{
+		key:  'u'
+		kind: .unset
+	}]
+	defer {
+		unsafe { unset_a.free() }
+	}
+	if _ := ls.write(make_test_log('m', 'sc', 1_735_689_600, .info, unset_a)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_record
+		errors.destroy_error(err)
+	}
+
+	// Reject invalid UTF-8 in attribute key/value and span/log strings.
+	mut bad_utf8_bytes := [u8(0xff), 0xfe]
+	defer {
+		unsafe { bad_utf8_bytes.free() }
+	}
+	bad_utf8 := unsafe { tos(bad_utf8_bytes.data, bad_utf8_bytes.len) }
+	if _ := ls.write(make_test_log(bad_utf8, 'sc', 1_735_689_600, .info, []observe.AttrView{})) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_record
+		errors.destroy_error(err)
+	}
+	if _ := ss.write(make_test_span(bad_utf8, 'sc', 1_735_689_600, 1_735_689_601, 2, 2, []observe.AttrView{})) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_record
+		errors.destroy_error(err)
+	}
+
+	// Reject inverted span timestamps (end < start) and pre-1970 timestamps.
+	ts_pre := bclock.new_timestamp(-1, 0, 0, .utc_z, 9, .manual) or { panic(err) }
+	if _ := ls.write(logs.LogRecordView{
+		timestamp: ts_pre
+		level:     .info
+		target:    'sc'
+		message:   'pre-epoch'
+	})
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_record
+		errors.destroy_error(err)
+	}
+	ts_hi := bclock.new_timestamp(1_735_689_610, 0, 0, .utc_z, 9, .manual) or { panic(err) }
+	ts_lo := bclock.new_timestamp(1_735_689_600, 0, 0, .utc_z, 9, .manual) or { panic(err) }
+	base := make_test_span('inv', 'sc', 1_735_689_600, 1_735_689_601, 3, 3, []observe.AttrView{})
+	if _ := ss.write(traces.SpanView{
+		scope_name: 'sc'
+		name:       'inv'
+		kind:       .server
+		trace_ctx:  base.trace_ctx
+		start_time: ts_hi
+		end_time:   ts_lo
+		status:     .ok
+	})
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_record
+		errors.destroy_error(err)
+	}
+
+	// Valid boundary values: min_i64, max_u64, AttrKind.redacted (default + custom marker).
+	mut ok_attrs := [
+		observe.attr_int('min_i', min_i64),
+		observe.attr_uint('max_u', max_u64),
+		observe.AttrView{
+			key:     'secret_default'
+			kind:    .redacted
+			int_val: 999999
+		},
+		observe.AttrView{
+			key:     'secret_custom'
+			kind:    .redacted
+			str_val: '***MASKED***'
+		},
+	]
+	defer {
+		unsafe { ok_attrs.free() }
+	}
+	ls.write(make_test_log('bounds-ok', 'sc', 1_735_689_600, .warn, ok_attrs)) or { panic(err) }
+	mut ctx := bctx.background()
+	rep := exp.drain(mut ctx) or { panic(err) }
+	assert rep.sent == 1
+	assert mt.captured.len == 1
+	assert bytes_contain_ascii(mt.captured[0].body, '18446744073709551615')
+	assert bytes_contain_ascii(mt.captured[0].body, '[REDACTED]')
+	assert bytes_contain_ascii(mt.captured[0].body, '***MASKED***')
+}
+
+struct MidCancelState {
+mut:
+	cancel &bctx.Cancel = unsafe { nil }
+	status int
+	calls  int
+}
+
+fn mid_cancel_send_cb(user_data voidptr, _ RequestView, mut _ []u8, mut _ bctx.Context) !HttpReply {
+	mut st := unsafe { &MidCancelState(user_data) }
+	st.calls++
+	st.cancel.cancel()
+	if st.status == 0 {
+		return errors.new_literal(err_transport_failed, .unavailable, 'canceled during send')
+	}
+	return HttpReply{
+		status_code:  st.status
+		content_type: protobuf_content_type
+		body_len:     0
+	}
+}
+
+struct ReentrantRetryState {
+mut:
+	exp            Exporter
+	destroy_in_slp bool
+	send_calls     int
+	sleep_calls    int
+}
+
+fn reentrant_503_send_cb(user_data voidptr, _ RequestView, mut _ []u8, mut _ bctx.Context) !HttpReply {
+	mut st := unsafe { &ReentrantRetryState(user_data) }
+	st.send_calls++
+	if !st.destroy_in_slp {
+		st.exp.destroy()
+	}
+	return HttpReply{
+		status_code:  503
+		content_type: protobuf_content_type
+		retry_after:  '1'
+		body_len:     0
+	}
+}
+
+fn reentrant_destroy_sleep_cb(user_data voidptr, _ u64, mut _ bctx.Context) ! {
+	mut st := unsafe { &ReentrantRetryState(user_data) }
+	st.sleep_calls++
+	st.exp.destroy()
+}
+
+struct CloseWaitState {
+mut:
+	exp     Exporter
+	mtx     &sync.Mutex = unsafe { nil }
+	entered bool
+}
+
+fn close_wait_503_send_cb(user_data voidptr, _ RequestView, mut _ []u8, mut _ bctx.Context) !HttpReply {
+	mut st := unsafe { &CloseWaitState(user_data) }
+	st.mtx.lock()
+	st.entered = true
+	st.mtx.unlock()
+	return HttpReply{
+		status_code:  503
+		content_type: protobuf_content_type
+		retry_after:  '5'
+		body_len:     0
+	}
+}
+
+fn close_wait_drain_worker(st &CloseWaitState) {
+	mut s := unsafe { &CloseWaitState(st) }
+	mut ctx := bctx.background()
+	_ = s.exp.drain(mut ctx) or {
+		errors.destroy_error(err)
+		return
+	}
+}
+
+fn test_http_4xx_502_cancel_timeout_reentrant_retry_destroy_and_concurrent_close() {
+	// 1. Permanent 4xx (401, 403, 404, 413) stop in 1 attempt with rejected == 1 and 0 leaks.
+	mut perm_codes := [401, 403, 404, 413]
+	defer {
+		unsafe { perm_codes.free() }
+	}
+	for code in perm_codes {
+		mut mt := new_mock_transport(2)
+		mt.status_seq = [code]
+		mut exp := new_exporter_with_config(Config{
+			limits:       Limits{
+				max_queue_bytes: 4096
+				max_batch_bytes: 2048
+				max_reply_bytes: 512
+				max_attempts:    3
+			}
+			service_name: 'perm-4xx'
+		}, TransportRef{
+			send_fn:   mock_send_cb
+			user_data: &mt
+		}) or { panic(err) }
+		ls := exp.log_sink() or { panic(err) }
+		ls.write(make_test_log('m', 'sc', 1_735_689_600, .info, []observe.AttrView{})) or {
+			panic(err)
+		}
+		mut bg := bctx.background()
+		rep := exp.drain(mut bg) or { panic(err) }
+		assert mt.calls == 1
+		assert rep.rejected == 1
+		assert rep.unknown_outcome == 0
+		assert rep.reserved_bytes == 0
+		exp.destroy()
+		mt.destroy()
+	}
+
+	// 2. HTTP 502 exhausts max_attempts -> unknown_outcome == 1.
+	wall := bclock.new_timestamp(1_735_689_600, 0, 0, .utc_z, 0, .manual) or { panic(err) }
+	mut mc := bclock.new_manual_clock(wall, 1_000_000) or { panic(err) }
+	defer {
+		mc.destroy()
+	}
+	mono := mc.monotonic_source() or { panic(err) }
+	mut root := bctx.background_with_clock(mono) or { panic(err) }
+
+	mut mt502 := new_mock_transport(2)
+	defer {
+		mt502.destroy()
+	}
+	mt502.status_seq = [502]
+	mut rec502 := new_sleep_recorder(mut mc, 8)
+	defer {
+		rec502.destroy()
+	}
+	mut exp502 := new_exporter_with_config(Config{
+		limits:        Limits{
+			max_queue_bytes: 4096
+			max_batch_bytes: 2048
+			max_reply_bytes: 512
+			max_attempts:    2
+		}
+		service_name:  's502'
+		retry_base_ms: 10
+		retry_max_ms:  50
+		jitter_seed:   7
+		sleep_fn:      virtual_sleep_cb
+		sleep_data:    &rec502
+	}, TransportRef{
+		send_fn:   mock_send_cb
+		user_data: &mt502
+	}) or { panic(err) }
+	defer {
+		exp502.destroy()
+	}
+	ls502 := exp502.log_sink() or { panic(err) }
+	ls502.write(make_test_log('m502', 'sc', 1_735_689_600, .err, []observe.AttrView{})) or {
+		panic(err)
+	}
+	rep502 := exp502.drain(mut root) or { panic(err) }
+	assert mt502.calls == 2
+	assert rep502.unknown_outcome == 1
+	assert rep502.rejected == 0
+
+	// 3. Expired deadline at drain() entry returns err_deadline_exceeded with 0 transport calls.
+	mut dl_ctx, mut dl_cancel := bctx.with_timeout_bounded(mut root, time.second, 4, 4) or {
+		panic(err)
+	}
+	defer {
+		dl_cancel.close()
+		dl_ctx.destroy()
+	}
+	mc.advance(2 * time.second) or { panic(err) }
+	if _ := exp502.drain(mut dl_ctx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_deadline_exceeded
+		errors.destroy_error(err)
+	}
+
+	// 4. Mid-drain ctx cancellation on retryable 503 parks batch cleanly with 0 leaks.
+	mut bg2 := bctx.background()
+	mut cctx, mut ccancel := bctx.with_cancel_bounded(mut bg2, 4, 4) or { panic(err) }
+	defer {
+		ccancel.close()
+		cctx.destroy()
+	}
+	mut mc_st := MidCancelState{
+		cancel: &ccancel
+		status: 503
+	}
+	mut exp_mc := new_exporter_with_config(Config{
+		limits:       Limits{
+			max_queue_bytes: 8192
+			max_batch_bytes: 4096
+			max_reply_bytes: 512
+			max_attempts:    3
+		}
+		service_name: 'mid-cancel'
+	}, TransportRef{
+		send_fn:   mid_cancel_send_cb
+		user_data: &mc_st
+	}) or { panic(err) }
+	defer {
+		exp_mc.destroy()
+	}
+	ls_mc := exp_mc.log_sink() or { panic(err) }
+	ls_mc.write(make_test_log('mc', 'sc', 1_735_689_600, .info, []observe.AttrView{})) or {
+		panic(err)
+	}
+	rep_mc := exp_mc.drain(mut cctx) or { panic(err) }
+	assert mc_st.calls == 1
+	assert rep_mc.retry_deferred
+	assert rep_mc.pending_records == 1
+
+	// 5. Re-entrant destroy() from send_fn returning retryable 503 (0 UAF, 0 leaks).
+	mut rr1 := &ReentrantRetryState{
+		destroy_in_slp: false
+	}
+	defer {
+		unsafe { free(rr1) }
+	}
+	rr1.exp = new_exporter_with_config(Config{
+		limits:       Limits{
+			max_queue_bytes: 8192
+			max_batch_bytes: 4096
+			max_reply_bytes: 512
+			max_attempts:    3
+		}
+		service_name: 'rr-503'
+	}, TransportRef{
+		send_fn:   reentrant_503_send_cb
+		user_data: voidptr(rr1)
+	}) or { panic(err) }
+	ls_rr1 := rr1.exp.log_sink() or { panic(err) }
+	ls_rr1.write(make_test_log('rr1', 'sc', 1_735_689_600, .info, []observe.AttrView{})) or {
+		panic(err)
+	}
+	rep_rr1 := rr1.exp.drain(mut bg2) or { panic(err) }
+	assert rr1.send_calls == 1
+	assert rep_rr1.pending_records == 1
+	assert rr1.exp.is_closed()
+	rr1.exp.destroy()
+
+	// 6. Re-entrant destroy() from inside sleep_fn (0 UAF, 0 leaks).
+	mut rr2 := &ReentrantRetryState{
+		destroy_in_slp: true
+	}
+	defer {
+		unsafe { free(rr2) }
+	}
+	rr2.exp = new_exporter_with_config(Config{
+		limits:       Limits{
+			max_queue_bytes: 8192
+			max_batch_bytes: 4096
+			max_reply_bytes: 512
+			max_attempts:    3
+		}
+		service_name: 'rr-slp'
+		sleep_fn:     reentrant_destroy_sleep_cb
+		sleep_data:   voidptr(rr2)
+	}, TransportRef{
+		send_fn:   reentrant_503_send_cb
+		user_data: voidptr(rr2)
+	}) or { panic(err) }
+	ls_rr2 := rr2.exp.log_sink() or { panic(err) }
+	ls_rr2.write(make_test_log('rr2', 'sc', 1_735_689_600, .info, []observe.AttrView{})) or {
+		panic(err)
+	}
+	rep_rr2 := rr2.exp.drain(mut bg2) or { panic(err) }
+	assert rr2.send_calls == 1
+	assert rr2.sleep_calls == 1
+	assert rep_rr2.retry_deferred
+	assert rr2.exp.is_closed()
+	rr2.exp.destroy()
+
+	// 7. Concurrent close() while drainer is inside OS-clock retry wait exits cleanly (0 race, 0 leak).
+	mut cw := &CloseWaitState{
+		mtx: sync.new_mutex()
+	}
+	defer {
+		cw.exp.destroy()
+		cw.mtx.destroy()
+		unsafe {
+			free(cw.mtx)
+			free(cw)
+		}
+	}
+	cw.exp = new_exporter_with_config(Config{
+		limits:       Limits{
+			max_queue_bytes: 8192
+			max_batch_bytes: 4096
+			max_reply_bytes: 512
+			max_attempts:    3
+		}
+		service_name: 'close-wait'
+	}, TransportRef{
+		send_fn:   close_wait_503_send_cb
+		user_data: voidptr(cw)
+	}) or { panic(err) }
+	ls_cw := cw.exp.log_sink() or { panic(err) }
+	ls_cw.write(make_test_log('cw', 'sc', 1_735_689_600, .info, []observe.AttrView{})) or {
+		panic(err)
+	}
+	t_cw := spawn close_wait_drain_worker(cw)
+	mut cw_waited := 0
+	for cw_waited < 20000 {
+		if cw.exp.report().retry_bytes > 0 {
+			break
+		}
+		time.sleep(200 * time.microsecond)
+		cw_waited++
+	}
+	assert cw_waited < 20000
+	cw.exp.close()
+	t_cw.wait()
+	assert cw.exp.is_closed()
+	assert cw.exp.report().pending_records == 1
+}
+
+struct MalformedReplyTransport {
+mut:
+	calls          int
+	body_len       int
+	raw_body_bytes u64
+	reply_body     []u8
+}
+
+fn (mut m MalformedReplyTransport) destroy() {
+	if m.reply_body.cap > 0 {
+		unsafe { m.reply_body.free() }
+	}
+}
+
+fn malformed_reply_send_cb(user_data voidptr, _ RequestView, mut reply_buf []u8, mut _ bctx.Context) !HttpReply {
+	mut m := unsafe { &MalformedReplyTransport(user_data) }
+	m.calls++
+	if m.reply_body.len > 0 && m.reply_body.len <= reply_buf.len {
+		unsafe { vmemcpy(reply_buf.data, m.reply_body.data, m.reply_body.len) }
+	}
+	return HttpReply{
+		status_code:    200
+		content_type:   protobuf_content_type
+		body_len:       m.body_len
+		raw_body_bytes: m.raw_body_bytes
+	}
+}
+
+fn test_malformed_200_replies_and_near_max_u64_retry_timing() {
+	// 1. Negative body_len, body_len > reply_buf.len, in-cap raw_body_bytes truncation mismatch,
+	// and partial_success.rejected > batch_count all fail closed as unknown_outcome with 0 retries.
+	mut ps_overflow := encode_partial_success_reply(5, 'more than batch')
+	defer {
+		unsafe { ps_overflow.free() }
+	}
+	mut body_4 := [u8(0x0a), 0x02, 0x08, 0x00]
+	defer {
+		unsafe { body_4.free() }
+	}
+
+	for mode := 0; mode < 4; mode++ {
+		mut mt := MalformedReplyTransport{}
+		if mode == 0 {
+			mt.body_len = -1
+		} else if mode == 1 {
+			mt.body_len = 9999
+		} else if mode == 2 {
+			mt.body_len = 4
+			mt.raw_body_bytes = 10 // in-cap mismatch (<= 512) -> truncated reply
+			mt.reply_body = []u8{len: 4}
+			unsafe { vmemcpy(mt.reply_body.data, body_4.data, 4) }
+		} else {
+			mt.body_len = ps_overflow.len
+			mt.reply_body = []u8{len: ps_overflow.len}
+			unsafe { vmemcpy(mt.reply_body.data, ps_overflow.data, ps_overflow.len) }
+		}
+		mut exp := new_exporter_with_config(Config{
+			limits:       Limits{
+				max_queue_bytes: 8192
+				max_batch_bytes: 4096
+				max_reply_bytes: 512
+				max_attempts:    3
+			}
+			service_name: 'malformed-200'
+		}, TransportRef{
+			send_fn:   malformed_reply_send_cb
+			user_data: &mt
+		}) or { panic(err) }
+		ls := exp.log_sink() or { panic(err) }
+		ls.write(make_test_log('r1', 'sc', 1_735_689_600, .info, []observe.AttrView{})) or {
+			panic(err)
+		}
+		ls.write(make_test_log('r2', 'sc', 1_735_689_601, .info, []observe.AttrView{})) or {
+			panic(err)
+		}
+		mut bg := bctx.background()
+		rep := exp.drain(mut bg) or { panic(err) }
+		assert mt.calls == 1
+		assert rep.sent == 0
+		assert rep.unknown_outcome == 2
+		assert rep.reserved_bytes == 0
+		exp.destroy()
+		mt.destroy()
+	}
+
+	// 2. Exact u64 boundary: ManualClock at max_u64 - 5s with Retry-After: 5 succeeds after exact 5s advance.
+	wall := bclock.new_timestamp(1_735_689_600, 0, 0, .utc_z, 0, .manual) or { panic(err) }
+	mut mc_exact := bclock.new_manual_clock(wall, max_u64 - u64(5_000_000_000)) or { panic(err) }
+	defer {
+		mc_exact.destroy()
+	}
+	mut mt_exact := new_mock_transport(2)
+	defer {
+		mt_exact.destroy()
+	}
+	mt_exact.status_seq = [429, 200]
+	mt_exact.retry_after_seq = ['5', '']
+	mut exp_exact := new_exporter_with_config(Config{
+		limits:       Limits{
+			max_queue_bytes: 8192
+			max_batch_bytes: 4096
+			max_reply_bytes: 512
+			max_attempts:    3
+		}
+		service_name: 'u64-exact'
+	}, TransportRef{
+		send_fn:   mock_send_cb
+		user_data: &mt_exact
+	}) or { panic(err) }
+	defer {
+		exp_exact.destroy()
+	}
+	ls_exact := exp_exact.log_sink() or { panic(err) }
+	ls_exact.write(make_test_log('ex', 'sc', 1_735_689_600, .info, []observe.AttrView{})) or {
+		panic(err)
+	}
+	mut ctx_exact := bctx.background_with_clock(mc_exact.monotonic_source() or { panic(err) }) or {
+		panic(err)
+	}
+	r_ex1 := exp_exact.drain(mut ctx_exact) or { panic(err) }
+	assert r_ex1.retry_deferred
+	assert r_ex1.next_retry_delay_ns == 5_000_000_000
+	mc_exact.advance(5 * time.second) or { panic(err) }
+	r_ex2 := exp_exact.drain(mut ctx_exact) or { panic(err) }
+	assert !r_ex2.retry_deferred
+	assert r_ex2.sent == 1
+
+	// 3. Near max_u64 overflow boundary: ManualClock at max_u64 - 1 with Retry-After: 1s.
+	// Advancing 1ns to max_u64 MUST NOT shorten the 1s delay (stays deferred with 999_999_999 ns remaining!).
+	mut mc_near := bclock.new_manual_clock(wall, max_u64 - u64(1)) or { panic(err) }
+	defer {
+		mc_near.destroy()
+	}
+	mut mt_near := new_mock_transport(2)
+	defer {
+		mt_near.destroy()
+	}
+	mt_near.status_seq = [429, 200]
+	mt_near.retry_after_seq = ['1', '']
+	mut exp_near := new_exporter_with_config(Config{
+		limits:       Limits{
+			max_queue_bytes: 8192
+			max_batch_bytes: 4096
+			max_reply_bytes: 512
+			max_attempts:    3
+		}
+		service_name: 'u64-near'
+	}, TransportRef{
+		send_fn:   mock_send_cb
+		user_data: &mt_near
+	}) or { panic(err) }
+	defer {
+		exp_near.destroy()
+	}
+	ls_near := exp_near.log_sink() or { panic(err) }
+	ls_near.write(make_test_log('nr', 'sc', 1_735_689_600, .info, []observe.AttrView{})) or {
+		panic(err)
+	}
+	mut ctx_near := bctx.background_with_clock(mc_near.monotonic_source() or { panic(err) }) or {
+		panic(err)
+	}
+	r_nr1 := exp_near.drain(mut ctx_near) or { panic(err) }
+	assert mt_near.calls == 1
+	assert r_nr1.retry_deferred
+	assert r_nr1.next_retry_delay_ns == 1_000_000_000
+	mc_near.advance(time.nanosecond) or { panic(err) }
+	r_nr2 := exp_near.drain(mut ctx_near) or { panic(err) }
+	assert mt_near.calls == 1 // NEVER retries early at max_u64!
+	assert r_nr2.retry_deferred
+	assert r_nr2.next_retry_delay_ns == 999_999_999
+}
+
+struct CloseDestroyRaceState {
+mut:
+	exp            Exporter
+	closer_handle  Exporter
+	mtx            &sync.Mutex = unsafe { nil }
+	in_send        bool
+	closer_started bool
+	closer_done    bool
+}
+
+fn close_destroy_race_send_cb(user_data voidptr, _ RequestView, mut _ []u8, mut _ bctx.Context) !HttpReply {
+	mut st := unsafe { &CloseDestroyRaceState(user_data) }
+	st.mtx.lock()
+	st.in_send = true
+	st.mtx.unlock()
+
+	// Wait until the concurrent closer thread has entered close() (setting st.closed = true and active_closers++).
+	mut waited := 0
+	for waited < 20000 {
+		if st.exp.is_closed() {
+			break
+		}
+		time.sleep(100 * time.microsecond)
+		waited++
+	}
+	assert waited < 20000
+	// Invoke destroy() re-entrantly while the other thread is blocked inside close().
+	st.exp.destroy()
+	return HttpReply{
+		status_code:  200
+		content_type: protobuf_content_type
+		body_len:     0
+	}
+}
+
+fn concurrent_closer_worker(st &CloseDestroyRaceState) {
+	mut s := unsafe { &CloseDestroyRaceState(st) }
+	mut waited := 0
+	for waited < 20000 {
+		s.mtx.lock()
+		ready := s.in_send
+		s.mtx.unlock()
+		if ready {
+			break
+		}
+		time.sleep(100 * time.microsecond)
+		waited++
+	}
+	assert waited < 20000
+	s.mtx.lock()
+	s.closer_started = true
+	s.mtx.unlock()
+	s.closer_handle.close()
+	s.mtx.lock()
+	s.closer_done = true
+	s.mtx.unlock()
+}
+
+fn test_concurrent_close_waiter_with_reentrant_destroy_quiescence() {
+	mut st := &CloseDestroyRaceState{
+		mtx: sync.new_mutex()
+	}
+	defer {
+		st.mtx.destroy()
+		unsafe {
+			free(st.mtx)
+			free(st)
+		}
+	}
+	st.exp = new_exporter_with_config(Config{
+		limits:       Limits{
+			max_queue_bytes: 8192
+			max_batch_bytes: 4096
+			max_reply_bytes: 512
+			max_attempts:    2
+		}
+		service_name: 'close-destroy-quiesce'
+	}, TransportRef{
+		send_fn:   close_destroy_race_send_cb
+		user_data: voidptr(st)
+	}) or { panic(err) }
+	st.closer_handle = st.exp
+
+	ls := st.exp.log_sink() or { panic(err) }
+	ls.write(make_test_log('cd', 'sc', 1_735_689_600, .info, []observe.AttrView{})) or {
+		panic(err)
+	}
+	t_close := spawn concurrent_closer_worker(st)
+	mut bg := bctx.background()
+	rep := st.exp.drain(mut bg) or { panic(err) }
+	t_close.wait()
+
+	assert rep.sent == 1
+	assert st.closer_started
+	assert st.closer_done
+	assert st.exp.is_closed()
 }

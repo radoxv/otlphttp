@@ -10,11 +10,15 @@ import time
 const ns_per_sec = u64(1_000_000_000)
 const max_retry_after_secs = max_u64 / ns_per_sec
 
-fn saturating_add_u64(a u64, b u64) u64 {
-	if b > max_u64 - a {
-		return max_u64
+fn remaining_retry_delay_ns(parked_at_ns u64, retry_delay_ns u64, now_ns u64) u64 {
+	if now_ns <= parked_at_ns {
+		return retry_delay_ns
 	}
-	return a + b
+	elapsed := now_ns - parked_at_ns
+	if elapsed >= retry_delay_ns {
+		return u64(0)
+	}
+	return retry_delay_ns - elapsed
 }
 
 fn is_leap_year_greg(y int) bool {
@@ -160,16 +164,23 @@ pub fn parse_retry_after_ns(header string, now_utc_sec i64) !u64 {
 	// Case 1: delay-seconds (1*DIGIT)
 	if header[lo] >= `0` && header[lo] <= `9` {
 		mut secs := u64(0)
+		mut overflow := false
 		for i := lo; i < hi; i++ {
 			b := header[i]
 			if b < `0` || b > `9` {
 				return errors.new_literal(err_invalid_retry_after, .invalid_input, 'invalid digit in Retry-After delta-seconds')
 			}
-			d := u64(b - `0`)
-			if secs > (max_retry_after_secs - d) / 10 {
-				return errors.new_literal(err_invalid_retry_after, .limit_exceeded, 'Retry-After delta-seconds overflows u64 nanoseconds')
+			if !overflow {
+				d := u64(b - `0`)
+				if secs > (max_retry_after_secs - d) / 10 {
+					overflow = true
+				} else {
+					secs = secs * 10 + d
+				}
 			}
-			secs = secs * 10 + d
+		}
+		if overflow {
+			return errors.new_literal(err_invalid_retry_after, .limit_exceeded, 'Retry-After delta-seconds overflows u64 nanoseconds')
 		}
 		return secs * ns_per_sec
 	}
@@ -263,7 +274,11 @@ fn compute_retry_delay_ns(mut st ExporterState, attempt int, retry_after string,
 		if parsed := parse_retry_after_ns(retry_after, now_sec) {
 			return if parsed > max_ra_ns { max_ra_ns } else { parsed }
 		} else {
+			is_overflow := errors.category_of(err) == .limit_exceeded
 			errors.destroy_error(err)
+			if is_overflow {
+				return max_ra_ns
+			}
 		}
 	}
 	policy := resilience.RetryPolicy{
@@ -292,6 +307,11 @@ fn classify_reply(mut st ExporterState, reply HttpReply, batch_count u64, attemp
 		}
 	}
 	if reply.status_code == 200 {
+		if !is_valid_protobuf_content_type(reply.content_type) {
+			return SendOutcome{
+				disp: .corrupt_200
+			}
+		}
 		if reply.body_len < 0 || reply.body_len > st.reply_buf.len {
 			return SendOutcome{
 				disp: .corrupt_200
@@ -349,24 +369,26 @@ fn classify_reply(mut st ExporterState, reply HttpReply, batch_count u64, attemp
 	}
 }
 
-// wait_for_retry_delay waits until target_ns without holding st.mtx.
-// Enforces Adv-M5: if delay_ns exceeds ctx.remaining(), returns .deferred_deadline
-// immediately without sleeping and without retrying prematurely.
-fn wait_for_retry_delay(mut st ExporterState, mut ctx bctx.Context, delay_ns u64, target_ns u64) WaitOutcome {
+// wait_for_retry_delay waits until retry_delay_ns has elapsed since parked_at_ns
+// without holding st.mtx (overflow-free across the entire u64 monotonic domain).
+// Enforces Adv-M5: if remaining delay exceeds ctx.remaining(), returns
+// .deferred_deadline immediately without sleeping or retrying prematurely.
+fn wait_for_retry_delay(mut st ExporterState, mut ctx bctx.Context, parked_at_ns u64, retry_delay_ns u64) WaitOutcome {
 	if ctx.cause_code() != 0 {
 		return .deferred_deadline
 	}
+	clk := ctx.clock_source()
+	initial_rem := remaining_retry_delay_ns(parked_at_ns, retry_delay_ns, clk.now_ns())
 	if rem := ctx.remaining() {
-		if rem <= 0 || delay_ns > u64(rem) {
+		if rem <= 0 || initial_rem > u64(rem) {
 			return .deferred_deadline
 		}
 	}
-	if delay_ns == 0 {
+	if initial_rem == 0 {
 		return .ready
 	}
-	clk := ctx.clock_source()
 	if st.sleep_fn != unsafe { nil } {
-		st.sleep_fn(st.sleep_data, delay_ns, mut ctx) or {
+		st.sleep_fn(st.sleep_data, initial_rem, mut ctx) or {
 			errors.destroy_error(err)
 			return .deferred_deadline
 		}
@@ -376,7 +398,7 @@ fn wait_for_retry_delay(mut st ExporterState, mut ctx bctx.Context, delay_ns u64
 		st.mtx.lock()
 		closed := st.closed
 		st.mtx.unlock()
-		if closed || clk.now_ns() < target_ns {
+		if closed || remaining_retry_delay_ns(parked_at_ns, retry_delay_ns, clk.now_ns()) > 0 {
 			return .deferred_deadline
 		}
 		return .ready
@@ -397,11 +419,10 @@ fn wait_for_retry_delay(mut st ExporterState, mut ctx bctx.Context, delay_ns u64
 		if closed {
 			return .deferred_deadline
 		}
-		now := clk.now_ns()
-		if now >= target_ns {
+		rem_wait := remaining_retry_delay_ns(parked_at_ns, retry_delay_ns, clk.now_ns())
+		if rem_wait == 0 {
 			return .ready
 		}
-		rem_wait := target_ns - now
 		if rem := ctx.remaining() {
 			if rem <= 0 || rem_wait > u64(rem) {
 				return .deferred_deadline
@@ -472,7 +493,8 @@ fn pop_fresh_batch_locked(mut st ExporterState, sig SignalKind) PendingBatch {
 		records:        recs
 		reserved_bytes: reserved
 		attempts:       0
-		not_before_ns:  0
+		parked_at_ns:   0
+		retry_delay_ns: 0
 	}
 }
 
@@ -541,20 +563,14 @@ fn compute_fresh_min_retry_delay(st &ExporterState, clk bctx.MonotonicClockRef) 
 	mut best := u64(0)
 	s.mtx.lock()
 	if s.trace_retry.active && s.trace_retry.clock_domain_id == dom {
-		rem := if s.trace_retry.not_before_ns > now_ns {
-			s.trace_retry.not_before_ns - now_ns
-		} else {
-			u64(0)
-		}
+		rem := remaining_retry_delay_ns(s.trace_retry.parked_at_ns, s.trace_retry.retry_delay_ns,
+			now_ns)
 		best = rem
 		found = true
 	}
 	if s.log_retry.active && s.log_retry.clock_domain_id == dom {
-		rem := if s.log_retry.not_before_ns > now_ns {
-			s.log_retry.not_before_ns - now_ns
-		} else {
-			u64(0)
-		}
+		rem := remaining_retry_delay_ns(s.log_retry.parked_at_ns, s.log_retry.retry_delay_ns,
+			now_ns)
 		if !found || rem < best {
 			best = rem
 			found = true
@@ -601,7 +617,7 @@ pub fn (mut e Exporter) drain(mut ctx bctx.Context) !ExportReport {
 		if should_destroy {
 			for {
 				st.mtx.lock()
-				done := st.active_producers == 0 && !st.drainer_active
+				done := st.active_producers == 0 && !st.drainer_active && st.active_closers == 0
 				st.mtx.unlock()
 				if done {
 					break
@@ -661,10 +677,15 @@ pub fn (mut e Exporter) drain(mut ctx bctx.Context) !ExportReport {
 		// Acquire next batch (pending retry batch first, else fresh FIFO batch).
 		st.mtx.lock()
 		has_retry := if sig == .traces { st.trace_retry.active } else { st.log_retry.active }
-		retry_nb := if sig == .traces {
-			st.trace_retry.not_before_ns
+		retry_parked_at := if sig == .traces {
+			st.trace_retry.parked_at_ns
 		} else {
-			st.log_retry.not_before_ns
+			st.log_retry.parked_at_ns
+		}
+		retry_delay := if sig == .traces {
+			st.trace_retry.retry_delay_ns
+		} else {
+			st.log_retry.retry_delay_ns
 		}
 		mut batch := PendingBatch{}
 		if !has_retry {
@@ -673,10 +694,9 @@ pub fn (mut e Exporter) drain(mut ctx bctx.Context) !ExportReport {
 		st.mtx.unlock()
 
 		if has_retry {
-			now_ns := clk.now_ns()
-			if now_ns < retry_nb {
-				rem_wait := retry_nb - now_ns
-				wres := wait_for_retry_delay(mut st, mut ctx, rem_wait, retry_nb)
+			rem_wait := remaining_retry_delay_ns(retry_parked_at, retry_delay, clk.now_ns())
+			if rem_wait > 0 {
+				wres := wait_for_retry_delay(mut st, mut ctx, retry_parked_at, retry_delay)
 				if wres != .ready {
 					retry_deferred = true
 					if wres == .deferred_deadline {
@@ -743,8 +763,8 @@ pub fn (mut e Exporter) drain(mut ctx bctx.Context) !ExportReport {
 
 			// Retryable failure with remaining attempt budget.
 			now_after := clk.now_ns()
-			target_ns := saturating_add_u64(now_after, outcome.retry_delay)
-			batch.not_before_ns = target_ns
+			batch.parked_at_ns = now_after
+			batch.retry_delay_ns = outcome.retry_delay
 			batch.clock_domain_id = clk_dom
 
 			// Transition inflight -> retry BEFORE waiting so accounting stays exact.
@@ -765,7 +785,7 @@ pub fn (mut e Exporter) drain(mut ctx bctx.Context) !ExportReport {
 				break
 			}
 
-			wres := wait_for_retry_delay(mut st, mut ctx, outcome.retry_delay, target_ns)
+			wres := wait_for_retry_delay(mut st, mut ctx, now_after, outcome.retry_delay)
 			if wres != .ready {
 				st.mtx.lock()
 				park_retry_batch_locked(mut st, batch)

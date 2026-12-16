@@ -400,7 +400,13 @@ fn test_law_close_quiescence_under_concurrent_producers() {
 	t0 := spawn mpsc_producer_worker(a0)
 	t1 := spawn mpsc_producer_worker(a1)
 
-	time.sleep(500 * time.microsecond)
+	mut waited := 0
+	for stdatomic.load_u64(&cnt.enqueued) == 0 && stdatomic.load_u64(&cnt.dropped) == 0
+		&& waited < 20000 {
+		time.sleep(50 * time.microsecond)
+		waited++
+	}
+	assert waited < 20000
 	// close() marks closed and waits for in-progress producer callbacks to quiesce.
 	exp.close()
 	assert exp.is_closed()

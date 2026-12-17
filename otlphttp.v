@@ -12,7 +12,7 @@ import observe.traces
 import sync
 import time
 
-pub const version = '0.1.0'
+pub const version = '0.1.1'
 
 // Allocated error-code range for radoxv/otlphttp: 264000..265999 (root module: 264001..264099).
 pub const err_invalid_config = 264001
